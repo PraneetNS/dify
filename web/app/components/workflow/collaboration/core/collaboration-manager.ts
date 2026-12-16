@@ -225,6 +225,7 @@ export class CollaborationManager {
     const socket = this.getActiveSocket()
     if (!socket) return
 
+    const provider = this.provider
     this.rejoinInProgress = true
     console.warn('Collaboration session expired, attempting to rejoin workflow.')
     emitWithAuthGuard(
@@ -232,10 +233,14 @@ export class CollaborationManager {
       'user_connect',
       { workflow_id: this.currentAppId },
       {
-        onAck: () => {
+        onAck: (body: unknown) => {
+          if (this.provider !== provider) return
           this.rejoinInProgress = false
+          if (body && typeof body === 'object' && 'msg' in body && body.msg === 'connected')
+            provider?.flushRejectedUpdates()
         },
         onUnauthorized: () => {
+          if (this.provider !== provider) return
           this.rejoinInProgress = false
           console.error('Rejoin failed due to authorization error, forcing disconnect.')
           this.forceDisconnect()
@@ -343,7 +348,7 @@ export class CollaborationManager {
   }
 
   private populateNodeContainer(container: LoroMap<Record<string, Value>>, node: Node): void {
-    const listFields = new Set(['variables', 'prompt_template', 'parameters'])
+    const listFields = new Set(['variables', 'parameters'])
     container.set('id', node.id)
     container.set('type', node.type)
     container.set('position', toLoroValue(node.position))
@@ -392,7 +397,8 @@ export class CollaborationManager {
       if (!this.shouldSyncDataKey(key)) return
       handledKeys.add(key)
 
-      if (listFields.has(key)) this.syncList(container, key, Array.isArray(value) ? value : [])
+      if (listFields.has(key) || (key === 'prompt_template' && Array.isArray(value)))
+        this.syncList(container, key, Array.isArray(value) ? value : [])
       else dataContainer.set(key, toLoroValue(value))
     })
 
@@ -1933,6 +1939,7 @@ export class CollaborationManager {
     })
 
     socket.on('disconnect', (reason) => {
+      this.rejoinInProgress = false
       this.clearInitialSyncRetry()
       this.cursors = {}
       this.onlineUsers = []

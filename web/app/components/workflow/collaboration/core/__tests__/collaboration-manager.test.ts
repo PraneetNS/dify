@@ -3,12 +3,14 @@ import type {
   NodePanelPresenceMap,
   NodePanelPresenceUser,
 } from '@/app/components/workflow/collaboration/types/collaboration'
-import type { CommonNodeType, Edge, Node } from '@/app/components/workflow/types'
+import type { CommonNodeType, Edge, Node, PromptItem } from '@/app/components/workflow/types'
 import { LoroDoc } from 'loro-crdt/base64'
 import { Position } from 'reactflow'
 import { CollaborationManager } from '@/app/components/workflow/collaboration/core/collaboration-manager'
-import { BlockEnum } from '@/app/components/workflow/types'
+import { BlockEnum, EditionType } from '@/app/components/workflow/types'
+import { webSocketClient } from '../websocket-manager'
 import { attachCrdtRuntime } from './test-crdt-runtime'
+import { createSocket } from './test-socket'
 
 const NODE_ID = '1760342909316'
 
@@ -83,10 +85,6 @@ type ParameterExtractorNodeData = {
   vision: {
     enabled: boolean
   }
-}
-
-type LLMNodeDataWithUnknownTemplate = Omit<LLMNodeData, 'prompt_template'> & {
-  prompt_template: unknown
 }
 
 type ManagerDoc = LoroDoc | { commit: () => void }
@@ -257,6 +255,43 @@ const setupManager = (): {
   internals.crdtTrusted = true
   return { manager, internals }
 }
+
+it('replays rejected prompt edits after rejoining so peers can apply later changes', async () => {
+  const { socket, emit, receive } = createSocket('writer')
+  vi.spyOn(webSocketClient, 'connect').mockReturnValue(socket)
+  vi.spyOn(webSocketClient, 'getSocket').mockReturnValue(socket)
+  vi.spyOn(webSocketClient, 'isConnected').mockReturnValue(true)
+  const manager = new CollaborationManager()
+  attachCrdtRuntime(manager)
+  const peers = [new LoroDoc(), new LoroDoc()]
+  const graph = (text: string) => [createLLMNodeSnapshot([{ id: 'system', role: 'system', text }])]
+  const updates = () => emit.mock.calls.filter(([name]) => name === 'graph_event')
+  const connection = await manager.connect('app')
+  try {
+    receive('status', { isLeader: true })
+    manager.setNodes([], graph('A'))
+    for (const peer of peers) peer.import(updates()[0]![1])
+    manager.setNodes(graph('A'), graph('AB'))
+    const [, rejected, reject] = updates()[1]!
+    reject({ msg: 'unauthorized' }, 401)
+    expect(updates()).toHaveLength(2)
+    const joins = emit.mock.calls.filter(([name]) => name === 'user_connect')
+    expect(joins).toHaveLength(2)
+    joins[1]![2]({ msg: 'connected' })
+    expect(updates()[2]![1]).toEqual(rejected)
+    manager.setNodes(graph('AB'), graph('ABC'))
+    for (const peer of peers) {
+      for (const [, update] of updates().slice(2)) peer.import(update)
+      expect(peer.getMap('nodes').toJSON()).toHaveProperty(
+        [LLM_NODE_ID, 'data', 'prompt_template', 0, 'text'],
+        'ABC',
+      )
+    }
+  } finally {
+    manager.disconnect(connection)
+    vi.restoreAllMocks()
+  }
+})
 
 describe('CollaborationManager syncNodes', () => {
   let manager: CollaborationManager
@@ -566,22 +601,57 @@ describe('CollaborationManager syncNodes', () => {
     expect(storedData.variables).toBeUndefined()
   })
 
-  it('treats non-array list inputs as empty lists during synchronization', () => {
-    const { manager: promptManager, internals: promptInternals } = setupManager()
+  it('preserves completion prompt objects when adding, editing, and reloading nodes', () => {
+    const { manager: promptManager } = setupManager()
+    const prompt: PromptItem = { text: '测试指令', edition_type: EditionType.basic }
+    const baseNode = createLLMNodeSnapshot([])
+    const completionNode = {
+      ...baseNode,
+      data: {
+        ...baseNode.data,
+        model: { ...baseNode.data.model, mode: 'completion' },
+        prompt_template: prompt,
+      },
+    }
 
-    const nodeWithInvalidTemplate = createLLMNodeSnapshot([])
-    promptInternals.syncNodes([], [deepClone(nodeWithInvalidTemplate)])
+    promptManager.setNodes([], [completionNode])
+    expect(promptManager.getNodes()[0]).toHaveProperty('data.prompt_template', prompt)
 
-    const mutated = deepClone(nodeWithInvalidTemplate) as Node<LLMNodeDataWithUnknownTemplate>
-    mutated.data.prompt_template = 'not-an-array'
+    const updatedPrompt: PromptItem = { ...prompt, text: '修改后的测试指令' }
+    const updatedNode = {
+      ...completionNode,
+      data: { ...completionNode.data, prompt_template: updatedPrompt },
+    }
+    promptManager.setNodes([completionNode], [updatedNode])
+    expect(promptManager.getNodes()[0]).toHaveProperty('data.prompt_template', updatedPrompt)
 
-    promptInternals.syncNodes([deepClone(nodeWithInvalidTemplate)], [mutated])
+    const { manager: reloadedManager } = setupManager()
+    reloadedManager.setNodes([], deepClone(promptManager.getNodes()))
+    expect(reloadedManager.getNodes()[0]).toHaveProperty('data.prompt_template', updatedPrompt)
+  })
 
-    const stored = promptManager
-      .getNodes()
-      .find((node) => node.id === LLM_NODE_ID) as Node<LLMNodeData>
-    expect(Array.isArray(stored.data.prompt_template)).toBe(true)
-    expect(stored.data.prompt_template).toHaveLength(0)
+  it('preserves prompt shape when switching between chat and completion models', () => {
+    const { manager: promptManager } = setupManager()
+    const chatNode = createLLMNodeSnapshot([{ id: 'system', role: 'system', text: 'Chat prompt' }])
+    promptManager.setNodes([], [chatNode])
+
+    const completionPrompt: PromptItem = { text: '测试指令', edition_type: EditionType.basic }
+    const completionNode = {
+      ...chatNode,
+      data: {
+        ...chatNode.data,
+        model: { ...chatNode.data.model, mode: 'completion' },
+        prompt_template: completionPrompt,
+      },
+    }
+    promptManager.setNodes([chatNode], [completionNode])
+    expect(promptManager.getNodes()[0]).toHaveProperty('data.prompt_template', completionPrompt)
+
+    promptManager.setNodes([completionNode], [chatNode])
+    expect(promptManager.getNodes()[0]).toHaveProperty(
+      'data.prompt_template',
+      chatNode.data.prompt_template,
+    )
   })
 
   it('updates edges map when edges are added, modified, and removed', () => {
